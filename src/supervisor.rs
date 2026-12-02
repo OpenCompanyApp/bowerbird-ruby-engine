@@ -1,14 +1,19 @@
 //! Owns one guest and its deadline. Host effects are not owned by this process;
 //! termination cannot roll back or prove non-delivery of a dispatched mutation.
 use crate::{
-    failure, isolation,
+    cli::failure,
+    isolation,
     protocol::{Request, PROTOCOL},
     transport::{self, Reader, Writer},
 };
 use serde_json::Value;
 use std::{
     io,
-    os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::process::ExitStatusExt,
+    },
+    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -28,8 +33,24 @@ pub fn initial_request() -> Result<Value, String> {
 }
 
 pub fn run(request: Request) -> Result<(), String> {
-    request.validate()?;
-    let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    let binary = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut initial = Writer::default();
+    initial.enqueue(&request).map_err(|e| e.to_string())?;
+    supervise(&binary, request, 0, 1, initial, false).map_err(|e| e.to_string())
+}
+
+/// One watchdog and one disposable guest, shared by CLI and library callers.
+/// Library callers provide a private socket and run this loop on an owning
+/// thread. It must outlive the guest for Linux's thread-bound parent-death signal.
+pub(crate) fn supervise(
+    binary: &Path,
+    request: Request,
+    host_input: RawFd,
+    host_output: RawFd,
+    mut to_guest: Writer,
+    reset_signals: bool,
+) -> io::Result<()> {
+    let mut command = Command::new(binary);
     command
         .arg("--guest")
         .env_clear()
@@ -37,36 +58,52 @@ pub fn run(request: Request) -> Result<(), String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    use std::os::unix::process::CommandExt;
     #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        let parent = unsafe { libc::getpid() };
-        // Install before exec, checking the race where the supervisor dies
-        // between fork and prctl. The kernel kills a guest on supervisor loss.
+    let parent = unsafe { libc::getpid() };
+    // Only async-signal-safe operations belong between fork and exec. Reset
+    // inherited masks for library guests so SIGALRM/SIGPROF can enforce limits
+    // even when an embedding host blocks those signals in its threads.
+    if cfg!(target_os = "linux") || reset_signals {
         unsafe {
             command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(io::Error::last_os_error());
+                if reset_signals {
+                    let mut mask = std::mem::zeroed();
+                    if libc::sigemptyset(&mut mask) != 0
+                        || libc::sigprocmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut()) != 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
-                if libc::getppid() != parent {
-                    return Err(io::Error::other("Supervisor already exited"));
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
                 }
                 Ok(())
             });
         }
     }
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let input = child.stdin.take().unwrap();
-    let output = child.stdout.take().unwrap();
+    let mut child = command.spawn()?;
     let outcome = (|| -> io::Result<()> {
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("Missing guest stdin"))?;
+        let output = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("Missing guest stdout"))?;
         transport::nonblocking(input.as_raw_fd())?;
         transport::nonblocking(output.as_raw_fd())?;
         let deadline = Instant::now() + Duration::from_millis(request.limits.wall_ms);
         let mut host = Reader::default();
         let mut guest = Reader::default();
-        let mut to_guest = Writer::default();
         let mut to_host = Writer::default();
-        to_guest.enqueue(&serde_json::to_value(&request)?)?;
         let mut completed = false;
         let mut guest_closed = false;
         let mut pending_sequence = None;
@@ -80,7 +117,7 @@ pub fn run(request: Request) -> Result<(), String> {
                 if !to_host.pending() {
                     to_host.enqueue(&failure(&request.execution_id, "wall_timeout",
                         "Execution deadline exceeded; dispatched host effects may already have occurred"))?;
-                    to_host.send(1)?;
+                    to_host.send(host_output)?;
                 }
                 return Ok(());
             }
@@ -103,7 +140,7 @@ pub fn run(request: Request) -> Result<(), String> {
             }
             // Host input is consumed even during output backpressure so closing
             // stdin cancels promptly. Unsolicited or pipelined replies are invalid.
-            if let Some(reply) = host.receive(0)? {
+            if let Some(reply) = host.receive(host_input)? {
                 if reply["protocol"] != PROTOCOL || reply["execution_id"] != request.execution_id {
                     return Err(io::Error::other("Host identity mismatch"));
                 }
@@ -121,7 +158,7 @@ pub fn run(request: Request) -> Result<(), String> {
                 to_guest.enqueue(&reply)?;
             }
             to_guest.send(input.as_raw_fd())?;
-            to_host.send(1)?;
+            to_host.send(host_output)?;
             if completed && !to_host.pending() {
                 return Ok(());
             }
@@ -174,12 +211,12 @@ pub fn run(request: Request) -> Result<(), String> {
                     completed = true;
                 }
             }
-            let mut fds = vec![(0, libc::POLLIN)];
+            let mut fds = vec![(host_input, libc::POLLIN)];
             if to_guest.pending() {
                 fds.push((input.as_raw_fd(), libc::POLLOUT));
             }
             if to_host.pending() {
-                fds.push((1, libc::POLLOUT));
+                fds.push((host_output, libc::POLLOUT));
             }
             if !completed && !guest_closed && !to_host.pending() {
                 fds.push((output.as_raw_fd(), libc::POLLIN));
@@ -191,5 +228,5 @@ pub fn run(request: Request) -> Result<(), String> {
     // threads retain descriptors or global stdio locks after completion.
     let _ = child.kill();
     let _ = child.wait();
-    outcome.map_err(|e| e.to_string())
+    outcome
 }

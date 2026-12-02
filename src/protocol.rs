@@ -66,7 +66,97 @@ fn empty_object() -> Value {
     serde_json::json!({})
 }
 
+/// One event from the supervised guest. The envelope identifies the execution
+/// before a host dispatches a capability or accepts output.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct EventFrame {
+    pub protocol: String,
+    pub execution_id: String,
+    #[serde(flatten)]
+    pub event: GuestEvent,
+}
+
+/// The guest emits one terminal event, with zero or more calls or logs before it.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GuestEvent {
+    Call(CallbackRequest),
+    Log { values: Vec<Value> },
+    Completed(Completion),
+}
+
+/// One request for a catalogued capability, with its one-based sequence.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CallbackRequest {
+    pub sequence: u64,
+    pub path: String,
+    pub args: Vec<Value>,
+}
+
+/// The host reply must echo the execution identity and the call sequence.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename = "reply")]
+pub struct CallbackResponse {
+    pub protocol: String,
+    pub execution_id: String,
+    pub sequence: u64,
+    pub ok: bool,
+    #[serde(default)]
+    pub value: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Terminal guest outcome. Early supervisor failures may omit profile and usage.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Completion {
+    pub profile: Option<String>,
+    pub validated_only: Option<bool>,
+    #[serde(default)]
+    pub result: Value,
+    pub error: Option<GuestError>,
+    pub usage: Option<Usage>,
+}
+
+/// Structured guest or supervisor diagnostic. Guest text may contain untrusted data.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct GuestError {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub message: String,
+    pub source: Option<String>,
+    pub line: Option<i32>,
+    pub column: Option<i32>,
+}
+
+/// Measured guest usage when available.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Usage {
+    pub peak_memory_bytes: usize,
+    pub instructions: u64,
+    pub calls: usize,
+    pub cpu_ms: Option<f64>,
+}
+
 impl Request {
+    /// Build a request with the current protocol, profile and default budgets.
+    pub fn new(execution_id: impl Into<String>, source: impl Into<String>) -> Self {
+        Self {
+            protocol: PROTOCOL.into(),
+            profile: PROFILE.into(),
+            execution_id: execution_id.into(),
+            source: source.into(),
+            filename: filename(),
+            validate_only: false,
+            globals: empty_object(),
+            catalog: Vec::new(),
+            limits: Limits::default(),
+        }
+    }
+
+    /// Check host-supplied input against the engine's admission ceilings.
     pub fn validate(&self) -> Result<(), String> {
         if self.protocol != PROTOCOL || self.profile != PROFILE {
             return Err("Unsupported protocol/profile".into());
@@ -102,13 +192,10 @@ impl Request {
                 "Source name must be a short logical filename, not a filesystem path".into(),
             );
         }
-        if !self.globals.is_object()
-            || self
-                .globals
-                .as_object()
-                .unwrap()
-                .keys()
-                .any(|key| key != "ctx")
+        if !self
+            .globals
+            .as_object()
+            .is_some_and(|globals| globals.keys().all(|key| key == "ctx"))
         {
             return Err("Only the data-only ctx input is supported".into());
         }
@@ -127,9 +214,7 @@ impl Request {
     }
 }
 
-pub fn read_frame(reader: &mut impl Read) -> io::Result<Value> {
-    let mut header = [0; 4];
-    reader.read_exact(&mut header)?;
+pub(crate) fn frame_size(header: [u8; 4]) -> io::Result<usize> {
     let size = u32::from_be_bytes(header) as usize;
     if size == 0 || size > MAX_FRAME {
         return Err(io::Error::new(
@@ -137,22 +222,69 @@ pub fn read_frame(reader: &mut impl Read) -> io::Result<Value> {
             "Frame size limit",
         ));
     }
-    let mut data = vec![0; size];
+    Ok(size)
+}
+
+/// Read one length-prefixed JSON value, checking the byte cap before allocation.
+pub fn read_frame(reader: &mut impl Read) -> io::Result<Value> {
+    let mut header = [0; 4];
+    reader.read_exact(&mut header)?;
+    let mut data = vec![0; frame_size(header)?];
     reader.read_exact(&mut data)?;
     serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Encode one length-prefixed JSON value within the frame ceiling.
 pub fn write_frame(writer: &mut impl Write, value: &Value) -> io::Result<()> {
-    let data = serde_json::to_vec(value)?;
-    if data.len() > MAX_FRAME {
+    check_nesting(value, 0)?;
+    writer.write_all(&encode_frame(value)?)?;
+    writer.flush()
+}
+
+// A caller may build a Value in Rust without serde_json's decoder recursion
+// check. Bound nesting before passing any such value to the serializer.
+pub(crate) fn check_nesting(value: &Value, depth: usize) -> io::Result<()> {
+    if depth > 80 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Frame size limit",
+            "Frame nesting limit",
         ));
     }
-    writer.write_all(&(data.len() as u32).to_be_bytes())?;
-    writer.write_all(&data)?;
-    writer.flush()
+    match value {
+        Value::Array(values) => values.iter().try_for_each(|v| check_nesting(v, depth + 1)),
+        Value::Object(values) => values
+            .values()
+            .try_for_each(|v| check_nesting(v, depth + 1)),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn encode_frame(value: &impl Serialize) -> io::Result<Vec<u8>> {
+    struct Frame(Vec<u8>);
+
+    impl Write for Frame {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if data.len() > MAX_FRAME + 4 - self.0.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Frame size limit",
+                ));
+            }
+            self.0.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut frame = Frame(vec![0; 4]);
+    serde_json::to_writer(&mut frame, value)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let size = (frame.0.len() - 4) as u32;
+    frame.0[..4].copy_from_slice(&size.to_be_bytes());
+    Ok(frame.0)
 }
 
 #[cfg(test)]

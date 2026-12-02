@@ -41,11 +41,11 @@ jobs:
             runner: ubuntu-24.04-arm
             uname: aarch64
           - name: macOS ARM64
-            runner: macos-14
+            runner: macos-15
             uname: arm64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Verify the hosted runner architecture
         run: test "$(uname -m)" = "${{ matrix.uname }}"
@@ -53,13 +53,13 @@ jobs:
       # Cargo.toml declares rust-version 1.87. Pinning to that minimum makes
       # compatibility evidence reproducible instead of depending on stable.
       - name: Set up the minimum supported Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: '1.87'
+          toolchain: '1.87.0'
           components: clippy
 
       - name: Set up Ruby and rake for the pinned mruby build
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1.346.0
         with:
           ruby-version: '3.4'
           bundler: none
@@ -68,7 +68,7 @@ jobs:
         run: gem install rake --no-document
 
       - name: Set up PHP 8.4 for adapter smoke tests
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@d52fc211a0436f8839a587b3b5b8efddab4744ea # v2
         with:
           php-version: '8.4'
           coverage: none
@@ -91,6 +91,8 @@ jobs:
         run: |
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
+          cargo clippy --all-targets --locked --features tokio -- -D warnings
+          cargo test --locked --features tokio --test library --test library_lifecycle
           cargo build --locked --release
 
       - name: Exercise the PHP 8.4 adapter smoke scenarios
@@ -111,7 +113,7 @@ jobs:
 
       - name: Upload unsigned provenance inputs and dependency inventory
         if: matrix.name == 'Linux AMD64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: qualification-inputs-linux-amd64
           path: qualification-artifacts/
@@ -123,15 +125,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up nightly Rust with standard-library sources
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
         with:
+          toolchain: nightly-2025-10-10
           components: rust-src
 
       - name: Set up Ruby and rake for the pinned mruby build
-        uses: ruby/setup-ruby@v1
+        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1.346.0
         with:
           ruby-version: '3.4'
           bundler: none
@@ -173,10 +176,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install pinned nightly Rust for libFuzzer
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           # cargo-fuzz 0.13.2 requires Rust 1.91 or newer. Keep this exact
           # nightly separate from the engine's 1.87 compatibility baseline.
@@ -201,7 +204,7 @@ jobs:
 
       - name: Upload failing fuzz artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-artifacts-${{ github.sha }}
           path: fuzz/artifacts
