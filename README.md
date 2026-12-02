@@ -31,10 +31,55 @@ coverage-guided fuzzing of framing and request/value admission. These bounded
 checks do not replace sustained sanitizer/fuzz, release-artifact or deployment
 qualification.
 
+## Using the engine from Rust
+
+Provision and verify the pinned `vendor/mruby` checkout as above, and build
+`ruby-engine` from the same revision as the library. Add the provisioned
+checkout as a path dependency:
+
+```toml
+[dependencies]
+bowerbird-ruby-engine = { path = "../bowerbird-ruby-engine" }
+```
+
+Set `features = ["tokio"]` on that dependency to enable async execution. The
+default feature set needs no Tokio runtime. At deployment, configure the
+absolute path to the matching, trusted `ruby-engine` executable. The client
+starts it in guest mode and uses the same watchdog, resource limits, OS
+containment, and bounded framing as the CLI. Keep this executable separate
+from the host so the guest starts with the engine's minimal runtime.
+
+```rust
+use bowerbird_ruby_engine::{protocol::Request, Client, ClientError, Execution};
+
+fn evaluate(binary: &str) -> Result<Execution, ClientError> {
+    let client = Client::new(binary)?;
+    let mut request = Request::new("execution-42", "app.labels.lookup(42)");
+    request.catalog = vec!["labels.lookup".into()];
+    client.execute(request, |_capability, args| {
+        // Check the capability, actor and arguments before dispatching real effects.
+        Ok(serde_json::json!({"id": args.first(), "label": "example"}))
+    })
+}
+```
+
+For Tokio, implement `AsyncHost::call` with an async function and await
+`client.execute_async(request, &host)` on a runtime with I/O and time enabled.
+Dropping the execution future closes its control channel and the supervisor
+kills and reaps the guest. If you spawn the future into a Tokio task, abort the
+task to cancel it. Dropping a Tokio `JoinHandle` detaches its task.
+
+Guest outcomes include the result or a structured error, bounded logs, and
+usage when available. `ClientError` reports host-side admission, transport,
+protocol, and deadline failures. A blocking callback must bound its own I/O.
+The watchdog enforces guest limits even while a callback is pending.
+Applications own permission checks and effect disposition. A timeout,
+cancellation, or process exit cannot undo a dispatched action.
+
 ## CI evidence
 
 The `engine qualification` workflow builds the pinned mruby source, runs Clippy,
-the Rust test suite, and the seven-scenario PHP 8.4 smoke test on Linux AMD64,
+the Rust test suite (including the Tokio client), and the seven-scenario PHP 8.4 smoke test on Linux AMD64,
 Linux ARM64, and macOS ARM64 GitHub-hosted runners. The Linux ARM64 label is a
 GitHub public-preview runner label. A workflow definition or a green result is
 test evidence for that source revision only; it is not a production release,

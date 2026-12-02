@@ -7,14 +7,21 @@ publish = false
 description = "Isolated, bounded mruby guest and transport for independent application hosts"
 license = "Apache-2.0"
 
+[features]
+tokio = ["dep:tokio"]
+
 [dependencies]
-libc = "=0.2.175"
+libc = "=0.2.191"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.145"
 sha2 = "=0.10.9"
+tokio = { version = "=1.54.1", optional = true, features = ["io-util", "macros", "net", "rt", "time"] }
 
 [build-dependencies]
 cc = "=1.2.32"
+
+[lib]
+name = "bowerbird_ruby_engine"
 
 [[bin]]
 name = "ruby-engine"
