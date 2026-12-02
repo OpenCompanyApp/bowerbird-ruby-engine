@@ -81,7 +81,7 @@ pub(crate) fn supervise(
                         return Err(io::Error::last_os_error());
                     }
                     if libc::getppid() != parent {
-                        return Err(io::Error::other("Supervisor already exited"));
+                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
                     }
                 }
                 Ok(())
