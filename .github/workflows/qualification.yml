@@ -41,7 +41,7 @@ jobs:
             runner: ubuntu-24.04-arm
             uname: aarch64
           - name: macOS ARM64
-            runner: macos-14
+            runner: macos-15
             uname: arm64
 
     steps:
