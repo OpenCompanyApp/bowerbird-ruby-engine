@@ -106,6 +106,7 @@ pub(crate) fn supervise(
         let mut to_host = Writer::default();
         let mut completed = false;
         let mut guest_closed = false;
+        let mut guest_input_closed = false;
         let mut pending_sequence = None;
         let mut sequence = 0_u64;
         loop {
@@ -155,9 +156,13 @@ pub(crate) fn supervise(
                 {
                     return Err(io::Error::other("Unexpected host reply"));
                 }
-                to_guest.enqueue(&reply)?;
+                if !guest_input_closed {
+                    to_guest.enqueue(&reply)?;
+                }
             }
-            to_guest.send(input.as_raw_fd())?;
+            if !guest_input_closed && flush_guest_input(&mut to_guest, input.as_raw_fd())? {
+                guest_input_closed = true;
+            }
             to_host.send(host_output)?;
             if completed && !to_host.pending() {
                 return Ok(());
@@ -173,6 +178,9 @@ pub(crate) fn supervise(
                         match event["kind"].as_str() {
                             Some("completed") => completed = true,
                             Some("log") => (),
+                            // A callback that can no longer receive a reply must
+                            // never be dispatched after we observe the closed pipe.
+                            Some("call") if guest_input_closed => continue,
                             Some("call") => {
                                 sequence += 1;
                                 if request.validate_only
@@ -229,4 +237,95 @@ pub(crate) fn supervise(
     let _ = child.kill();
     let _ = child.wait();
     outcome
+}
+
+/// A closed stdin pipe means delivery stopped, while stdout and the
+/// child's exit status remain authoritative. Other I/O errors are fatal.
+fn flush_guest_input(writer: &mut Writer, input: RawFd) -> io::Result<bool> {
+    match writer.send(input) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+            *writer = Writer::default();
+            Ok(true)
+        }
+        result => result.map(|()| false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{protocol::encode_frame, Client};
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc, thread};
+
+    #[test]
+    fn flushing_a_pipe_after_child_exit_closes_only_guest_input() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 42"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let write_end = child.stdin.take().unwrap();
+        // Wait explicitly so the crash-before-write ordering holds on every run.
+        assert_eq!(child.wait().unwrap().code(), Some(42));
+        let mut writer = Writer::default();
+        writer.enqueue(&Value::Null).unwrap();
+        assert!(flush_guest_input(&mut writer, write_end.as_raw_fd()).unwrap());
+        assert!(!writer.pending());
+    }
+
+    #[test]
+    fn closed_guest_stdin_before_reply_still_reports_guest_exit() {
+        let directory =
+            std::env::temp_dir().join(format!("ruby-engine-closed-stdin-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let executable = directory.join("guest");
+        let exit = directory.join("exit");
+        let mut request = Request::new("closed-stdin", "app.wait");
+        request.catalog.push("wait".into());
+        let bytes = encode_frame(&request).unwrap().len();
+        let call = encode_frame(&json!({
+            "protocol": PROTOCOL, "execution_id": request.execution_id,
+            "kind": "call", "sequence": 1, "path": "wait", "args": [],
+        }))
+        .unwrap()
+        .into_iter()
+        .map(|byte| format!("\\0{byte:03o}"))
+        .collect::<String>();
+        // Drain the initial frame before closing stdin. Publish the call only
+        // after closing the pipe, and keep stdout open behind a test barrier
+        // so the supervisor must attempt the reply before it can see EOF.
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\ndd bs=1 count={bytes} >/dev/null 2>&1\nexec 0<&-\nprintf '%b' '{call}'\nwhile [ ! -f {exit:?} ]; do sleep 0.01; done\nexit 42\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let (calling, called) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let client = Client::new(executable).unwrap();
+            let outcome = client.execute(request, |_, _| {
+                calling.send(()).unwrap();
+                Ok(Value::Null)
+            });
+            finished.send(outcome).unwrap();
+        });
+        let called = called.recv_timeout(Duration::from_secs(2));
+        let before_exit = result.recv_timeout(Duration::from_millis(100));
+        fs::write(exit, "").unwrap();
+        worker.join().unwrap();
+        let outcome = before_exit
+            .is_err()
+            .then(|| result.recv_timeout(Duration::from_secs(1)).unwrap());
+        fs::remove_dir_all(directory).unwrap();
+        called.expect("the closed guest must have requested a callback");
+        let completion = outcome
+            .expect("supervisor returned before the guest exited")
+            .expect("guest exit must be a typed completion")
+            .completion;
+        assert_eq!(completion.error.unwrap().kind, "guest_terminated");
+    }
 }
